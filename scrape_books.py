@@ -6,6 +6,7 @@ scraping. Only the standard library is used.
 
 import argparse
 import csv
+import re
 import sys
 import time
 import urllib.error
@@ -14,6 +15,7 @@ import urllib.request
 from html.parser import HTMLParser
 
 BASE = "https://books.toscrape.com/catalogue/page-{}.html"
+RATING_WORDS = {"One": 1, "Two": 2, "Three": 3, "Four": 4, "Five": 5}
 
 
 class BookParser(HTMLParser):
@@ -23,6 +25,7 @@ class BookParser(HTMLParser):
         self.books = []
         self.current = None
         self.capture = None
+        self.in_heading = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -30,14 +33,18 @@ class BookParser(HTMLParser):
         if tag == "article" and "product_pod" in classes:
             self.current = {"title": "", "price": "", "rating": "",
                             "availability": "", "url": ""}
-        elif self.current is not None and tag == "a" and attrs.get("href"):
-            # first link in the card is the book page
-            if not self.current["url"]:
-                self.current["url"] = attrs["href"]
-                self.capture = "title"
-        elif self.current is not None and tag == "p":
+        elif self.current is None:
+            return
+        elif tag == "h3":
+            self.in_heading = True
+        elif tag == "a" and self.in_heading and attrs.get("href"):
+            # heading link holds the full title, card text is cut short
+            self.current["url"] = attrs["href"]
+            self.current["title"] = attrs.get("title", "").strip()
+        elif tag == "p":
             if "star-rating" in classes:
-                self.current["rating"] = classes.replace("star-rating", "").strip()
+                word = classes.replace("star-rating", "").strip()
+                self.current["rating"] = RATING_WORDS.get(word, "")
             elif "price_color" in classes:
                 self.capture = "price"
             elif "availability" in classes:
@@ -50,11 +57,20 @@ class BookParser(HTMLParser):
                 self.current[self.capture] += text
 
     def handle_endtag(self, tag):
-        if tag in ("a", "p"):
+        if tag == "p":
             self.capture = None
-        if tag == "article" and self.current is not None:
+        elif tag == "h3":
+            self.in_heading = False
+        elif tag == "article" and self.current is not None:
             self.books.append(self.current)
             self.current = None
+
+
+def clean_price(text):
+    # price comes like a pound sign plus number, keep only the number
+    # so the csv column can be used for sums and sorting
+    match = re.search(r"[\d.]+", text.replace(",", ""))
+    return float(match.group()) if match else ""
 
 
 def fetch(url, tries=3):
@@ -73,14 +89,21 @@ def fetch(url, tries=3):
 
 def scrape(pages):
     books = []
+    seen = set()
     for page in range(1, pages + 1):
         url = BASE.format(page)
         parser = BookParser()
         parser.feed(fetch(url))
+        kept = 0
         for book in parser.books:
             book["url"] = urllib.parse.urljoin(url, book["url"])
+            if book["url"] in seen:
+                continue
+            seen.add(book["url"])
+            book["price"] = clean_price(book["price"])
             books.append(book)
-        print(f"page {page}: {len(parser.books)} books")
+            kept += 1
+        print(f"page {page}: {kept} books")
     return books
 
 
@@ -88,6 +111,9 @@ def main():
     ap = argparse.ArgumentParser(description="Scrape book prices to csv")
     ap.add_argument("--pages", type=int, default=3, help="how many pages to read")
     ap.add_argument("--out", default="books.csv", help="output csv file")
+    ap.add_argument("--max-price", type=float, help="keep books at or below this price")
+    ap.add_argument("--min-rating", type=int, choices=range(1, 6),
+                    help="keep books with at least this rating")
     args = ap.parse_args()
 
     try:
@@ -95,6 +121,11 @@ def main():
     except Exception as err:
         print(f"could not fetch pages: {err}", file=sys.stderr)
         return 1
+
+    if args.max_price is not None:
+        books = [b for b in books if b["price"] != "" and b["price"] <= args.max_price]
+    if args.min_rating is not None:
+        books = [b for b in books if b["rating"] != "" and b["rating"] >= args.min_rating]
 
     with open(args.out, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
